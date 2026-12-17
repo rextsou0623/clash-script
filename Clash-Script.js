@@ -3,7 +3,7 @@
 // 需要支持 empty-fallback 的 Mihomo；空地区组拒绝连接，不回退到直连。
 // 美国组为手动选择，应用后请在面板选择一个美国节点。
 // 节点地区依据名称识别，并非实际出口地理位置检测。
-// 与最新版 YAML 对齐：32 个策略组，保留手动选择、延迟选优、地区选择。
+// 局域网链接默认直连，可手动切换至 HOME。
 // 沿用输入节点和代理集合，不添加机场名或节点前缀，不内置机场订阅。
 // HTTP 代理集合仅手动更新；规则集仍每天更新，节点健康检查仍为 360 秒。
 // 客户端“订阅”页面的自动更新需在客户端设置中关闭，脚本不能修改该调度。
@@ -38,8 +38,7 @@ const customRules = [
   "DOMAIN-SUFFIX,quickconnect.to,DIRECT",
   "DOMAIN-SUFFIX,synology.com,DIRECT",
   "DOMAIN-SUFFIX,synology.me,DIRECT",
-  "PROCESS-NAME,SynologyDrive.exe,DIRECT",
-  "DOMAIN-SUFFIX,ui.com,DIRECT"
+  "PROCESS-NAME,SynologyDrive.exe,DIRECT"
 ];
 
 const ruleProviders = {
@@ -652,7 +651,7 @@ function main(input) {
     config.dns["direct-nameserver-follow-policy"] = true;
     const pattern = INFO_PATTERN + "|" + TRAFFIC_PATTERN + "|" + PREMIUM_PATTERN + (EXCLUDE_COUNTRIES ? "|" + COUNTRY_PATTERN : "");
     const excludeReg = new RegExp(pattern, "i");
-    const goExclude = "(?i)(?:" + pattern + ")";
+    const goExclude = "(?i)(?:" + pattern + ")|^HOME$";
     if (config.proxies !== undefined && !Array.isArray(config.proxies)) {
         throw new Error("proxies 必须是数组");
     }
@@ -677,8 +676,35 @@ function main(input) {
         throw new Error("过滤后没有可用节点或订阅提供商，请检查订阅和过滤条件");
     }
 
+    // HOME 仅供局域网链接使用，重复执行时替换同名节点。
+    config.proxies = config.proxies.filter(p => p.name !== "HOME");
+    config.proxies.push({
+        name: "HOME", type: "socks5", server: "zouyang.site", port: 44272,
+        username: "rexzouyang", password: "Woshizouyang00"
+    });
+
     config.profile = {...(config.profile || {}), "store-selected": true};
-    // 仅为 smtp.gmail.com 增加系统 DNS 策略；其余 DNS、TUN、浏览器指纹和 User-Agent 保持原样。
+    // HOME 使用独立的 DNS 查询，避免系统 DNS 将节点地址映射到 TUN。
+    const host = "zouyang.site";
+    const dns = config.dns;
+    const resolvers = ["https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"];
+    dns["nameserver-policy"][host] = resolvers;
+    if ((dns["proxy-server-nameserver"] || []).length) {
+        dns["proxy-server-nameserver-policy"] = {
+            ...(dns["proxy-server-nameserver-policy"] || {}), [host]: resolvers
+        };
+    }
+    const mode = dns["fake-ip-filter-mode"] || "blacklist";
+    const filters = dns["fake-ip-filter"] || [];
+    if (mode === "rule") {
+        const rule = "DOMAIN," + host + ",real-ip";
+        dns["fake-ip-filter"] = [rule, ...filters.filter(x => x !== rule)];
+    } else if (mode === "whitelist") {
+        // 白名单中未匹配的域名默认返回真实 IP，不删除其他域名的通配规则。
+        dns["fake-ip-filter"] = filters.filter(x => x !== host);
+    } else {
+        dns["fake-ip-filter"] = [...new Set([...filters, host])];
+    }
     config["unified-delay"] = true;
     config["tcp-concurrent"] = true;
     // 有原嗅探配置则原样保留（包括 enable:false）。
@@ -701,6 +727,7 @@ function main(input) {
         }
     }
     groups.splice(1, 0, {name: "地区选择", type: "select", proxies: regionNames});
+    groups.splice(2, 0, {name: "局域网链接", icon: "https://fastly.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color/Area.png", type: "select", proxies: ["DIRECT", "HOME"]});
     for (const region of regionConfig) {
         const manual = region.name === "🇺🇸 美国 📶";
         const group = {
@@ -717,6 +744,7 @@ function main(input) {
     config["rule-providers"] = clone(ruleProviders);
     // 专用域名规则先于宽泛的国内/国外规则；IP 规则作为后续兜底。
     config.rules = [
+        "IP-CIDR,192.168.0.0/16,局域网链接,no-resolve",
         "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
         ...customRules,
         "RULE-SET,private,全局直连",
